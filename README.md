@@ -23,7 +23,7 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IIS
 It asks two questions, so you don't need to set any variables:
 
 1. **At the start:** whether to restart the server automatically if an update needs it. Users who are signed in get a 5-minute warning. Answer, then walk away while it installs.
-2. **At the end:** once all fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
+2. **At the end:** once all fixes are in effect, it shows what it found in application and framework configuration files and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything. An unresolved key inventory returns `NEEDS_REVIEW` instead.
 
 Each step prints a timestamped status line, and its output shows as it runs. Installing a cumulative update can take 30 to 60 minutes.
 
@@ -72,8 +72,8 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | `WAITING_FOR_REBOOT` | 2 | An update is installed and needs a restart that nobody scheduled. Restart, then run it again. |
 | `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. |
 | `ERROR` | 4 | A script couldn't be downloaded or run. |
-| `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
-| `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
+| `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old, or key configuration that could not be inspected. |
+| `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but configuration holds keys/passwords, or an earlier rotation is incomplete or no longer covers the current inventory. |
 | `ALREADY_RUNNING` | 7 | Another run is still going on the same server, so this one did nothing. Check that run's result. |
 
 Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
@@ -113,16 +113,24 @@ IIS2Bleed's published attack reads `web.config`, and patching doesn't invalidate
 When you confirm, `Rotate-IISMachineKey.ps1` does the following:
 
 1. Refuses unless the IIS2Bleed fix is in effect and no restart is pending.
-2. Backs up each file it changes to `%windir%\Temp\IISKeyRotate\<date-time>`, readable only by Administrators and SYSTEM.
-3. For keys written into `web.config`:
+2. Creates a unique backup directory under `%windir%\Temp\IISKeyRotate`, restricts access to Administrators and SYSTEM, then backs up each file it changes. If setting permissions fails, it stops before copying secrets or changing keys.
+3. For keys written into application `web.config`, framework-wide `web.config`, or `machine.config` (32- and 64-bit .NET 2.0/4.x):
    - `KeyMode = Remove` (the default) sets them to `AutoGenerate,IsolateApps`.
    - `KeyMode = Replace` writes new random keys.
 4. Stops IIS, deletes every app pool's auto-generated keys, and starts IIS again. IIS is down for a few seconds.
-5. Records the rotation under `HKLM\SOFTWARE\Axon\IISKeyRotate`.
+5. Records the rotation and an inventory digest under `HKLM\SOFTWARE\Axon\IISKeyRotate`. The digest covers machine-key configuration, configuration paths, application mappings and app pools; it does not store key values. An unchanged inventory returns `ALREADY_DONE`. Changed inventories and markers from older script versions require another rotation, with the usual confirmation or `Apply=true`.
+
+Unreadable configuration, encrypted or external (`configSource`) machine-key sections, unresolved app pool identities and registry read errors return `NEEDS_REVIEW` before any changes. Resolve those items manually and rerun; `Force=true` does not bypass them. Failed profile-hive loads or unloads return `FAILED`, and IIS recovery is still attempted. An attempt is marked pending before keys change, so a failed or interrupted run cannot be mistaken for a completed rotation on the next run.
+
+Registered child applications are included. Ordinary subdirectories are not recursively rewritten. Completion confirms the script's rotation steps and IIS service recovery; it does not confirm application functionality. Validate the applications after rotation. Rollback copies contain old keys and may contain other credentials: retain them only as long as needed, and remove them after successful validation. Restoring a compromised key reintroduces it.
 
 Side effects: everyone signed in to the sites is signed out, and data an app encrypted with the old key may become unreadable. Check with the app vendor first.
 
 It never prints key values. It doesn't change connection-string passwords, which you need to change in the database and in `web.config` together. It refuses to run on SharePoint, which has its own procedure. Web farms need the same key on every server, so set those keys by hand.
+
+Use `Force=true` to rotate again after a new incident even if configuration has not changed. The completion digest is not a compromise detector and does not track runtime-generated registry key values.
+
+The regression suite runs with `pwsh -NoProfile -File tests/Rotation.Tests.ps1`. It exercises real configuration files and rotation/reporting logic with Windows registry, process and service operations simulated. A Windows/IIS integration run is still needed to validate those platform operations.
 
 ## What this doesn't do
 

@@ -17,16 +17,16 @@
            As a Datto component:  restarts only with RebootAfter = true.
       4. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
            In a console:          shows the report and asks before rotating.
-           As a Datto component:  rotates only with Apply = true. Otherwise COMPLETE when no machineKey or
-                                  password is written into web.config, KEYS_TO_REVIEW when one is (those are
-                                  what IIS2Bleed's published attack can read).
+           As a Datto component:  rotates only with Apply = true. Otherwise KEYS_TO_REVIEW when configuration
+                                  holds keys/passwords or an earlier rotation is incomplete or outdated.
+                                  Unresolved key inventories return NEEDS_REVIEW without changing keys.
 
     Every step downloads its script fresh from the IIS2heal repository on GitHub (raw.githubusercontent.com,
     branch main) and runs it as a separate 64-bit PowerShell process, so each script's own exit code and
     RESULT line are used. Step output is printed as it runs; the summary RESULT line comes last.
 
     Result              Exit  Meaning / next step
-    COMPLETE            0     all fixes in effect; keys rotated, or nothing in web.config that needs it
+    COMPLETE            0     all fixes in effect; keys rotated, or no inspected configuration needs rotation
     RESTART_SCHEDULED   0     an update is installed and the restart is scheduled (RebootAfter = true); run this
                               again after the restart
     FAILED              1     an install or the rotation failed; see the step output
@@ -35,8 +35,8 @@
     OUT_OF_SCOPE        3     not Windows Server 2016-2025
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
-    KEYS_TO_REVIEW      6     all fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
-                              if the server faced the internet while unpatched; change the passwords by hand
+    KEYS_TO_REVIEW      6     all fixes in effect; configuration holds keys/passwords or an earlier rotation is
+                              incomplete/outdated. Review exposure; rotate with Apply = true, change passwords by hand
     ALREADY_RUNNING     7     another run is still going on this server; this one did nothing. Check that run's
                               result. Two runs at once would share the download folder and break each other
 
@@ -59,7 +59,8 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.6, 2026-12-10. 1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
+    Version 1.7, 2026-12-11. 1.7: propagates unresolved key inventories and incomplete or outdated rotations.
+    1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
     Success; WAITING_FOR_REBOOT (exit 2, Failure in Datto) only when nobody scheduled one. Only one run at a time
     per server (ALREADY_RUNNING); that run doesn't write the UDF, so the real result isn't overwritten.
     1.5: adds CVE-2026-105519 (IIS access bypass); one out-of-band update fixes it and
@@ -275,11 +276,13 @@ try {
         if ($k.Status -eq 'REPORT_ONLY') {
             $keys  = [int]([regex]::Match($k.Line, 'explicit keys in (\d+)').Groups[1].Value)
             $pwds  = [int]([regex]::Match($k.Line, 'passwords in (\d+)').Groups[1].Value)
-            $found = $keys -gt 0 -or $pwds -gt 0
+            $rotationRequired = $k.Line -match 'rotation required: yes'
+            $found = $keys -gt 0 -or $pwds -gt 0 -or $rotationRequired
 
             if ($ask) {
-                if ($found) { $advice = "web.config holds $keys machineKey file(s) and $pwds password(s): rotate if this server faced the internet while unpatched" }
-                else        { $advice = 'no machineKey or password in web.config: rotate only if attacker code ran on this server (e.g. a Huntress NemesIIS incident)' }
+                if ($rotationRequired) { $advice = 'the previous rotation is incomplete or does not cover the current configuration; rotate again to establish a complete inventory' }
+                elseif ($found) { $advice = "configuration holds $keys machineKey file(s) and $pwds password(s): review exposure and rotate affected secrets" }
+                else        { $advice = 'no machineKey or password in the inspected configuration: rotate only if attacker code ran on this server (e.g. a Huntress NemesIIS incident)' }
                 Write-Output ''
                 Write-Output "Recommendation: $advice."
                 $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
@@ -296,12 +299,13 @@ try {
             } elseif ($found) {
                 $state.Keys = 'not rotated'
                 $final  = 'KEYS_TO_REVIEW'
-                $detail = "all fixes in effect; web.config holds $keys machineKey file(s) and $pwds password(s). Rotate (Apply = true) if this server faced the internet while unpatched"
+                $detail = "all fixes in effect; configuration holds $keys machineKey file(s) and $pwds password(s). Review exposure and rotate affected secrets"
+                if ($rotationRequired) { $detail = 'all fixes in effect; the previous rotation is incomplete or does not cover the current configuration. Rerun with Apply = true' }
                 break
             } else {
                 $state.Keys = 'not rotated'
                 $final  = 'COMPLETE'
-                $detail = 'all fixes in effect; no machineKey or password in web.config (rotate with Apply = true only if attacker code ran here)'
+                $detail = 'all fixes in effect; no machineKey or password in the inspected configuration (rotate with Apply = true only if attacker code ran here)'
                 break
             }
         }
@@ -309,6 +313,7 @@ try {
         if     ($k.Status -in 'DONE', 'ALREADY_DONE') { $final = 'COMPLETE'; $detail = 'all fixes in effect; machine keys rotated' }
         elseif ($k.Status -eq 'OUT_OF_SCOPE')         { $final = 'COMPLETE'; $detail = 'all fixes in effect; rotation not run: ' + ($k.Line -replace '^.*\|\s*', '') }
         elseif ($k.Status -eq 'BLOCKED')              { $final = 'NEEDS_REVIEW'; $detail = 'checks passed but the rotation script says BLOCKED' }
+        elseif ($k.Status -eq 'NEEDS_REVIEW')         { $final = 'NEEDS_REVIEW'; $detail = 'key inventory is incomplete; resolve the items reported by the rotation script and rerun' }
         else                                          { $final = 'FAILED'; $detail = "key rotation $($k.Status)" }
     } while ($false)
 } catch {

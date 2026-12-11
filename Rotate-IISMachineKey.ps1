@@ -18,9 +18,10 @@
     When it rotates:
       1. Refuses unless the IIS2Bleed fix is in effect (OS build at or above the fixed build, no reboot pending).
          Install the fix and reboot first: a key rotated while the leak is open can be read again.
-      2. Backs up each config file it changes to %windir%\Temp\IISKeyRotate\<date-time>
-         (Administrators and SYSTEM only). The backups hold the old keys, for rollback.
-      3. Keys written into web.config (site, application and machine-wide files):
+      2. Backs up each config file it changes to %windir%\Temp\IISKeyRotate\<date-time>-<unique-id>
+         after restricting access to Administrators and SYSTEM. Stops if permissions cannot be set.
+         The backups hold old keys and other configuration secrets, for rollback.
+      3. Keys written into web.config (site, application and framework-wide files) or machine.config:
            KeyMode = Remove (default)  sets validationKey and decryptionKey to AutoGenerate,IsolateApps, so the
                                        server makes its own keys and none are stored in web.config
            KeyMode = Replace           writes new random keys. Files that shared a key get the same new key.
@@ -29,7 +30,11 @@
       4. Stops IIS, deletes the auto-generated keys of every application pool account (HKLM AutoGenKeys and the
          account's own profile, .NET 2.0 and 4.x, 32- and 64-bit), starts IIS. ASP.NET makes new keys on the
          next request. IIS is down for a few seconds.
-      5. Records the rotation in HKLM\SOFTWARE\Axon\IISKeyRotate, so a later run doesn't rotate again.
+      5. Records the rotation and an inventory digest in HKLM\SOFTWARE\Axon\IISKeyRotate. A later run skips
+         only when configuration and app pools still match. A failed/interrupted rotation remains pending.
+
+    Unreadable, encrypted or external machineKey configuration, or unresolved app pool accounts/registry
+    reads, return NEEDS_REVIEW before changing anything. Resolve these manually; Force does not bypass them.
 
     Never prints key values. Lists connection strings that contain a password but doesn't change them: change
     each password on the database side and in web.config together.
@@ -40,23 +45,26 @@
 
     Result         Exit  Meaning
     DONE           0     keys rotated on this run
-    ALREADY_DONE   0     rotated on an earlier run (Force = true rotates again)
+    ALREADY_DONE   0     rotated on an earlier run; configuration and app pools still match (Force rotates again)
     FAILED         1     rotation started but a step failed; IIS is started again either way
     BLOCKED        2     IIS2Bleed fix not in effect yet, or a reboot is pending
     OUT_OF_SCOPE   3     not Windows Server, IIS not installed, SharePoint, or a Windows version IIS2Bleed
                          doesn't affect (Server 2016, 23H2; Force = true rotates anyway)
     ERROR          4     could not run
+    NEEDS_REVIEW   5     key inventory incomplete; no changes made, resolve the reported items and rerun
     REPORT_ONLY    6     shows what would change; set Apply = true to rotate
 
     Options (Datto RMM component variables, or $env:Name = 'value' before running in a console):
       Apply     = true|false      true: rotate without asking. false: report only. Not set: ask in a console,
                                   report only as a Datto component
-      KeyMode   = Remove|Replace  what to do with keys written into web.config (default: Remove)
+      KeyMode   = Remove|Replace  what to do with keys written into configuration files (default: Remove)
       Force     = true            rotate again after an earlier rotation, or on Server 2016/23H2
       ResultUDF = 1..30           also write the result line to that Datto RMM UDF
 
 .NOTES
-    Version 1.2, 2026-12-10. 1.2: always starts IIS again after the rotation, even when iisreset /stop fails
+    Version 1.3, 2026-12-11. 1.3: includes machine.config; rejects incomplete inventories, hive failures and
+    backup ACL failures; validates completion against the current inventory and retains pending attempts.
+    1.2: always starts IIS again after the rotation, even when iisreset /stop fails
     partway (1.1 left IIS stopped), and checks that every IIS service that was running is running again.
     1.1: asks before rotating when run in a console; the report counts keys and
     passwords found in web.config. Pairs with Verify-/Remediate-CVE-2026-145705.ps1 1.0.
@@ -121,7 +129,8 @@ function Read-Xml {
 }
 
 function Get-ConfigFile {
-    # web.config of every IIS site, application and virtual directory, plus the machine-wide web.config files
+    # Application roots and the framework configuration hierarchy. machineKey is application-scoped;
+    # registered child applications are included without recursively editing unrelated subdirectories.
     param([xml]$Ahc)
     $files = New-Object System.Collections.Generic.List[string]
     foreach ($vd in $Ahc.SelectNodes('//sites/site/application/virtualDirectory')) {
@@ -131,11 +140,14 @@ function Get-ConfigFile {
         if (-not $files.Contains($wc)) { $files.Add($wc) }
     }
     $fw = "$env:windir\Microsoft.NET"
-    foreach ($f in "$fw\Framework64\v4.0.30319\Config\web.config", "$fw\Framework\v4.0.30319\Config\web.config",
-                   "$fw\Framework64\v2.0.50727\CONFIG\web.config", "$fw\Framework\v2.0.50727\CONFIG\web.config") {
-        if (-not $files.Contains($f)) { $files.Add($f) }
+    foreach ($dir in "$fw\Framework64\v4.0.30319\Config", "$fw\Framework\v4.0.30319\Config",
+                     "$fw\Framework64\v2.0.50727\CONFIG", "$fw\Framework\v2.0.50727\CONFIG") {
+        foreach ($name in 'machine.config', 'web.config') {
+            $f = Join-Path $dir $name
+            if (-not $files.Contains($f)) { $files.Add($f) }
+        }
     }
-    $files | Where-Object { Test-Path -LiteralPath $_ }
+    $files | Where-Object { Test-Path -LiteralPath $_ -ErrorAction Stop }
 }
 
 function Get-KeyInventory {
@@ -148,15 +160,17 @@ function Get-KeyInventory {
         foreach ($mk in $doc.SelectNodes("//*[local-name()='machineKey']")) {
             $v = $mk.GetAttribute('validationKey')
             $d = $mk.GetAttribute('decryptionKey')
-            if ($mk.GetAttribute('configProtectionProvider')) {
+            if ($mk.GetAttribute('configSource')) {
+                [pscustomobject]@{ File = $f; Kind = 'external'; Detail = 'external machineKey section (configSource); rotate by hand' }
+            } elseif ($mk.GetAttribute('configProtectionProvider')) {
                 [pscustomobject]@{ File = $f; Kind = 'encrypted'; Detail = 'encrypted machineKey section; rotate by hand' }
             } elseif (($v -and $v -notlike 'AutoGenerate*') -or ($d -and $d -notlike 'AutoGenerate*')) {
                 [pscustomobject]@{ File = $f; Kind = 'explicit'; Detail = 'machineKey written into the file' }
             }
         }
         foreach ($cs in $doc.SelectNodes("//*[local-name()='connectionStrings']")) {
-            if ($cs.GetAttribute('configProtectionProvider')) {
-                [pscustomobject]@{ File = $f; Kind = 'password'; Detail = 'encrypted connectionStrings section; check for passwords by hand' }
+            if ($cs.GetAttribute('configProtectionProvider') -or $cs.GetAttribute('configSource')) {
+                [pscustomobject]@{ File = $f; Kind = 'password'; Detail = 'encrypted or external connectionStrings section; check for passwords by hand' }
                 continue
             }
             foreach ($add in $cs.SelectNodes("*[local-name()='add']")) {
@@ -166,6 +180,72 @@ function Get-KeyInventory {
             }
         }
     }
+}
+
+function Get-RotationFingerprint {
+    # Only the digest is persisted. Key values stay in memory and never enter the report or registry marker.
+    param([string[]]$Files, [xml]$Ahc, [object[]]$Pools)
+    $inventory = [ordered]@{
+        Version = 1
+        Files = @(
+            foreach ($f in ($Files | Sort-Object -Unique)) {
+                $doc = Read-Xml $f
+                [ordered]@{
+                    Path = [IO.Path]::GetFullPath($f).ToLowerInvariant()
+                    Keys = @(
+                        foreach ($mk in $doc.SelectNodes("//*[local-name()='machineKey']")) {
+                            $location = $mk.SelectSingleNode('ancestor::location')
+                            [ordered]@{ Location = $(if ($location) { $location.GetAttribute('path') } else { '' }); Section = $mk.OuterXml }
+                        }
+                    )
+                }
+            }
+        )
+        Pools = @($Pools | Sort-Object Pool | Select-Object Pool, Identity, Sid)
+        # Include mappings and profile settings, so a new application or identity cannot reuse an old marker.
+        Applications = @($Ahc.SelectNodes('//sites/site') | ForEach-Object { $_.OuterXml })
+        PoolSettings = @($Ahc.SelectNodes('//applicationPools') | ForEach-Object { $_.OuterXml })
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($inventory | ConvertTo-Json -Depth 12 -Compress))
+        -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+    } finally { $sha.Dispose() }
+}
+
+function Set-RotationPending {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $key = $base.CreateSubKey('SOFTWARE\Axon\IISKeyRotate')
+        try {
+            $key.SetValue('RotationPending', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $key.DeleteValue('RotatedAt', $false)
+            $key.DeleteValue('InventoryHash', $false)
+        } finally { $key.Close() }
+    } finally { $base.Close() }
+}
+
+function Set-RotationMarker {
+    param([string]$Fingerprint, [string]$KeyMode)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $key = $base.CreateSubKey('SOFTWARE\Axon\IISKeyRotate')
+        try {
+            $key.SetValue('InventoryHash', $Fingerprint, [Microsoft.Win32.RegistryValueKind]::String)
+            $key.SetValue('KeyMode', $KeyMode, [Microsoft.Win32.RegistryValueKind]::String)
+            $key.SetValue('RotatedAt', (Get-Date -Format 'yyyy-MM-dd HH:mm'), [Microsoft.Win32.RegistryValueKind]::String)
+            $key.SetValue('RotationPending', 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+        } finally { $key.Close() }
+    } finally { $base.Close() }
+}
+
+function New-SecureBackupDirectory {
+    param([string]$SysDir)
+    $path = Join-Path $env:windir ('Temp\IISKeyRotate\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+    $p = Start-Process -FilePath "$SysDir\icacls.exe" -ArgumentList "`"$path`" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F" -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -ne 0) { throw "Could not restrict backup permissions (icacls exit $($p.ExitCode)); no configuration files copied or changed" }
+    $path
 }
 
 function Get-AppPoolAccount {
@@ -222,10 +302,21 @@ function Invoke-AutoGenKey {
     $versions = '4.0.30319.0', '2.0.50727.0'
     foreach ($view in 'Registry64', 'Registry32') {
         $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
-        foreach ($ver in $versions) { $n += Invoke-AutoGenValue $hklm "SOFTWARE\Microsoft\ASP.NET\$ver\AutoGenKeys\$Sid" -Delete:$Delete }
+        try {
+            foreach ($ver in $versions) { $n += Invoke-AutoGenValue $hklm "SOFTWARE\Microsoft\ASP.NET\$ver\AutoGenKeys\$Sid" -Delete:$Delete }
+        } finally { $hklm.Close() }
     }
 
-    $hku    = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Registry64')
+    $hku = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users', 'Registry64')
+    try { $n += Invoke-ProfileAutoGenKey -Sid $Sid -SysDir $SysDir -Hku $hku -Delete:$Delete }
+    finally { $hku.Close() }
+    $n
+}
+
+function Invoke-ProfileAutoGenKey {
+    param([string]$Sid, [string]$SysDir, $Hku, [switch]$Delete)
+    $n = 0
+    $versions = '4.0.30319.0', '2.0.50727.0'
     $root   = $null
     $loaded = $null
     $probe  = $hku.OpenSubKey($Sid)
@@ -236,10 +327,13 @@ function Invoke-AutoGenKey {
         $prof = Get-RegValue "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid" 'ProfileImagePath'
         if ($prof) {
             $hive = Join-Path ([Environment]::ExpandEnvironmentVariables($prof)) 'NTUSER.DAT'
-            if (Test-Path -LiteralPath $hive) {
-                $tmp = 'IISKeyRotate_' + ($Sid -replace '-', '_')
+            if (Test-Path -LiteralPath $hive -ErrorAction Stop) {
+                $tmp = 'IISKeyRotate_' + [guid]::NewGuid().ToString('N')
                 $p = Start-Process -FilePath "$SysDir\reg.exe" -ArgumentList "load `"HKU\$tmp`" `"$hive`"" -Wait -PassThru -WindowStyle Hidden
-                if ($p.ExitCode -eq 0) { $root = $tmp; $loaded = $tmp }
+                if ($p.ExitCode -ne 0) { throw "Could not load profile hive for $Sid (reg.exe exit $($p.ExitCode)); auto-generated keys may remain" }
+                $root = $tmp; $loaded = $tmp
+            } else {
+                throw "Profile hive for $Sid is missing or inaccessible; could not verify its auto-generated keys"
             }
         }
     }
@@ -259,6 +353,7 @@ function Invoke-AutoGenKey {
                     if ($p.ExitCode -eq 0) { break }
                     Start-Sleep -Seconds 2
                 }
+                if ($p.ExitCode -ne 0) { throw "Could not unload profile hive HKU\$loaded (reg.exe exit $($p.ExitCode)); manual cleanup required" }
             }
         }
     }
@@ -301,7 +396,8 @@ function Invoke-Rotation {
     }
 
     [xml]$ahc = Get-Content -LiteralPath "$sysDir\inetsrv\config\applicationHost.config" -Raw
-    $r.Items  = @(Get-KeyInventory -Files @(Get-ConfigFile $ahc))
+    $files    = @(Get-ConfigFile $ahc)
+    $r.Items  = @(Get-KeyInventory -Files $files)
     $r.Pools  = @(Get-AppPoolAccount $ahc)
     foreach ($p in $r.Pools) {
         if (-not $p.Sid) { $p.KeysFound = 'account not found'; continue }
@@ -310,29 +406,38 @@ function Invoke-Rotation {
     }
 
     $explicitFiles = @($r.Items | Where-Object { $_.Kind -eq 'explicit' } | Select-Object -ExpandProperty File -Unique)
-    $marker        = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotatedAt'
-
-    if ($marker -and -not $force) {
-        $r.Status = 'ALREADY_DONE'; $r.Detail = "keys rotated $marker; Force = true rotates again"; return $r
+    $unresolved = @($r.Items | Where-Object { $_.Kind -in 'unreadable', 'encrypted', 'external' })
+    $unresolvedPools = @($r.Pools | Where-Object { -not $_.Sid -or $_.KeysFound -eq 'could not read' })
+    if ($unresolved.Count -or $unresolvedPools.Count) {
+        $r.Status = 'NEEDS_REVIEW'
+        $r.Detail = "cannot verify all keys: $($unresolved.Count) unresolved configuration item(s), $($unresolvedPools.Count) unresolved app pool(s); no rotation performed; resolve the reported items and rerun"
+        return $r
     }
+    $fingerprint   = Get-RotationFingerprint -Files $files -Ahc $ahc -Pools $r.Pools
+    $marker        = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotatedAt'
+    $savedHash     = Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'InventoryHash'
+    $staleMarker   = $marker -and ($savedHash -ne $fingerprint)
+    $pending       = Test-Truthy (Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotationPending')
+
     if ($gate.Covered -and -not $gate.Ok) {
         $r.Status = 'BLOCKED'
         $r.Detail = $(if ($gate.Reboot) { 'a reboot is pending; reboot, check, then rotate' } else { 'IIS2Bleed fix not installed yet; patch and reboot first' })
         return $r
     }
+    if ($marker -and -not $staleMarker -and -not $pending -and -not $force) {
+        $r.Status = 'ALREADY_DONE'; $r.Detail = "keys rotated $marker; configuration and app pools match; Force = true rotates again"; return $r
+    }
     if (-not $Apply) {
-        # The wrapper reads these two counts: keys or passwords in web.config are what IIS2Bleed can expose
+        # The wrapper reads these counts and the rotation-required flag when deciding whether review is due.
         $passCount = @($r.Items | Where-Object { $_.Kind -eq 'password' }).Count
         $r.Status  = 'REPORT_ONLY'
         $r.Detail  = 'explicit keys in {0} file(s), passwords in {1} connection string(s), {2} app pool(s); not rotated' -f $explicitFiles.Count, $passCount, $r.Pools.Count
+        if ($pending) { $r.Detail += '; rotation required: yes (a previous rotation did not complete)' }
+        elseif ($staleMarker) { $r.Detail += '; rotation required: yes (previous rotation does not cover the current inventory, or predates inventory tracking)' }
         return $r
     }
 
     # ---- rotate ----
-    $r.Backup = Join-Path $env:windir ('Temp\IISKeyRotate\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    New-Item -ItemType Directory -Path $r.Backup -Force | Out-Null
-    $null = Start-Process -FilePath "$sysDir\icacls.exe" -ArgumentList "`"$($r.Backup)`" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F" -Wait -PassThru -WindowStyle Hidden
-
     $newKeys = @{}   # old key pair -> new pair, so files that shared a key keep sharing one
     $stopTried = $false
     $problem   = $null
@@ -341,6 +446,9 @@ function Invoke-Rotation {
     $iisServices = @(Get-Service -Name 'WAS', 'W3SVC', 'AppHostSvc', 'IISADMIN', 'FTPSVC', 'W3LOGSVC', 'WMSVC' -ErrorAction SilentlyContinue |
                      Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
     try {
+        $r.Backup = New-SecureBackupDirectory -SysDir $sysDir
+        # Invalidate previous success before any key changes, including forced attempts that may fail.
+        Set-RotationPending
         foreach ($f in $explicitFiles) {
             Copy-Item -LiteralPath $f -Destination (Join-Path $r.Backup ($f -replace '[:\\/]', '_')) -Force
             $doc = Read-Xml $f
@@ -367,6 +475,7 @@ function Invoke-Rotation {
             $doc.Save($f)
             foreach ($i in $r.Items) { if ($i.File -eq $f -and $i.Kind -eq 'explicit') { $i.Detail = "machineKey written into the file: $(if ($keyMode -eq 'Remove') { 'now auto-generated' } else { 'replaced' })" } }
         }
+        $rotatedHash = Get-RotationFingerprint -Files $files -Ahc $ahc -Pools $r.Pools
 
         $stopTried = $true
         $p = Start-Process -FilePath "$sysDir\iisreset.exe" -ArgumentList '/stop' -Wait -PassThru -WindowStyle Hidden
@@ -407,11 +516,7 @@ function Invoke-Rotation {
     if ($problem) {
         $r.Status = 'FAILED'; $r.Detail = $problem
     } else {
-        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
-        $key  = $base.CreateSubKey('SOFTWARE\Axon\IISKeyRotate')
-        $key.SetValue('RotatedAt', (Get-Date -Format 'yyyy-MM-dd HH:mm'), [Microsoft.Win32.RegistryValueKind]::String)
-        $key.SetValue('KeyMode', $keyMode, [Microsoft.Win32.RegistryValueKind]::String)
-        $key.Close()
+        Set-RotationMarker -Fingerprint $rotatedHash -KeyMode $keyMode
         $r.Status = 'DONE'
         $r.Detail = '{0} config file(s) changed ({1}), auto-generated keys cleared for {2} app pool(s); users must sign in again' -f $explicitFiles.Count, $keyMode, $r.Pools.Count
     }
@@ -442,7 +547,7 @@ function Show-Result {
         Write-Output 'Config files with machine keys:'
         $keyItems | Format-Table File, Detail -AutoSize | Out-String -Width 250 | Write-Output
     } elseif ($Res.Status -ne 'OUT_OF_SCOPE') {
-        Write-Output 'Config files: no machineKey written into any IIS site or machine-wide web.config.'
+        Write-Output 'Config files: no explicit machineKey found in the inspected application and framework configuration files.'
     }
     if ($Res.Pools.Count) {
         Write-Output 'Application pools (auto-generated keys):'
@@ -455,7 +560,7 @@ function Show-Result {
     if ($Res.Backup) { Write-Output "Backups of changed files (old keys, Administrators and SYSTEM only): $($Res.Backup)" }
 }
 
-$exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; BLOCKED = 2; OUT_OF_SCOPE = 3; ERROR = 4; REPORT_ONLY = 6 }
+$exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; BLOCKED = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; REPORT_ONLY = 6 }
 
 # Apply = true rotates, Apply = false only reports. Not set: ask in an interactive console, report only elsewhere.
 $ask   = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
