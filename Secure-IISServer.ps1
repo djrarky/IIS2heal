@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One Datto component for the December 2026 IIS flaws: installs the NemesIIS, IIS2Bleed and CVE-2026-105519
+    Wrapper for the December 2026 IIS flaws: installs the NemesIIS, IIS2Bleed and CVE-2026-105519
     fixes, waits for the reboot, then checks ASP.NET machine keys and rotates them if you say so. Run it again
     after each reboot until it reports COMPLETE.
 
@@ -17,16 +17,21 @@
            As a Datto component:  restarts only with RebootAfter = true.
       4. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
            In a console:          shows the report and asks before rotating.
-           As a Datto component:  rotates only with Apply = true. Otherwise KEYS_TO_REVIEW when configuration
-                                  holds keys/passwords or an earlier rotation is incomplete or outdated.
+           As a Datto component:  rotates only with Apply = true. Otherwise KEYS_TO_REVIEW until a completed
+                                  rotation matches the current inventory, including auto-generated keys.
                                   Unresolved key inventories return NEEDS_REVIEW without changing keys.
+                                  Server 2016 reaches this step even though IIS2Bleed does not apply.
 
     Every step downloads its script fresh from the IIS2heal repository on GitHub (raw.githubusercontent.com,
     branch main) and runs it as a separate 64-bit PowerShell process, so each script's own exit code and
     RESULT line are used. Step output is printed as it runs; the summary RESULT line comes last.
 
+    For automatic deployment across reboots and N-sight reporting, use Deploy-IIS2Heal.ps1:
+      -Deploy -Apply -RebootAfter starts a durable worker; -StatusOnly collects the final result.
+    This wrapper on its own still requires another invocation after reboot.
+
     Result              Exit  Meaning / next step
-    COMPLETE            0     all fixes in effect; keys rotated, or no inspected configuration needs rotation
+    COMPLETE            0     all fixes in effect; keys rotated now or an earlier rotation still matches
     RESTART_SCHEDULED   0     an update is installed and the restart is scheduled (RebootAfter = true); run this
                               again after the restart
     FAILED              1     an install or the rotation failed; see the step output
@@ -35,8 +40,8 @@
     OUT_OF_SCOPE        3     not Windows Server 2016-2025
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
-    KEYS_TO_REVIEW      6     all fixes in effect; configuration holds keys/passwords or an earlier rotation is
-                              incomplete/outdated. Review exposure; rotate with Apply = true, change passwords by hand
+    KEYS_TO_REVIEW      6     all fixes in effect; keys have not been rotated, rotation was declined, or an earlier
+                              rotation is incomplete/outdated. Rotate with Apply = true; change passwords by hand
     ALREADY_RUNNING     7     another run is still going on this server; this one did nothing. Check that run's
                               result. Two runs at once would share the download folder and break each other
 
@@ -46,19 +51,26 @@
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
       irm https://raw.githubusercontent.com/djrarky/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
 
-    Options (Datto RMM component variables; in a console they skip the matching question):
+    Saved-script arguments (explicit arguments override matching Datto environment variables):
+      .\Secure-IISServer.ps1 -Unattended -Apply -RebootAfter -KeyMode Remove
+      -Unattended disables all prompts; it does not itself authorize rotation or reboot.
+
+    Options (also supported as Datto RMM component variables):
       RebootAfter = true|false      restart 5 minutes after an install that needs it (Datto default: don't restart)
       Apply       = true|false      true: rotate without asking. false: never rotate or ask. Not set: ask in a
                                     console, report only as a Datto component
       KeyMode     = Remove|Replace  passed to the rotation script (default: Remove)
-      Force       = true            passed to the rotation script (rotate again, or on Server 2016/23H2)
+      Force       = true            passed to the rotation script (rotate again, or allow an unsupported build)
       ResultUDF   = 1..30           write the summary line to that Datto RMM UDF
 
     Anyone who can change the scripts in the repository can run code as SYSTEM on every server this runs on.
     Keep the GitHub repository locked down.
 
 .NOTES
-    Version 1.8, 2026-12-11. 1.8: downloads all step scripts from the djrarky/IIS2heal fork.
+    Version 1.9, 2026-12-11. 1.9: reaches key rotation on Server 2016 and already-patched hosts; skipped/declined
+    rotation cannot report COMPLETE, including when only auto-generated keys are present. Adds named
+    arguments and Unattended mode for deployment; retains Datto environment-variable compatibility.
+    1.8: downloads all step scripts from the djrarky/IIS2heal fork.
     1.7: propagates unresolved key inventories and incomplete or outdated rotations.
     1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
     Success; WAITING_FOR_REBOOT (exit 2, Failure in Datto) only when nobody scheduled one. Only one run at a time
@@ -72,6 +84,16 @@
     Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
     Set the Datto component timeout to at least 120 minutes: one run can install the .NET and Windows updates.
 #>
+
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [switch]$RebootAfter,
+    [ValidateSet('Remove', 'Replace')][string]$KeyMode,
+    [switch]$Force,
+    [ValidateRange(1, 30)][int]$ResultUDF,
+    [switch]$Unattended
+)
 
 $Base = 'https://raw.githubusercontent.com/djrarky/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
 $Urls = @{
@@ -88,8 +110,25 @@ $Urls = @{
 
 function Test-Truthy { param($Value) [string]$Value -match '^(1|true|yes)$' }
 
+function Get-RunOptions {
+    # Explicit parameters, including -Apply:$false, override matching Datto environment variables.
+    param([System.Collections.IDictionary]$Parameters, [string[]]$Names)
+    $options = @{}
+    foreach ($name in $Names) {
+        if ($Parameters.ContainsKey($name)) {
+            $value = $Parameters[$name]
+            if ($value -is [System.Management.Automation.SwitchParameter]) { $value = ([bool]$value).ToString().ToLowerInvariant() }
+            $options[$name] = [string]$value
+        } else {
+            $options[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+    }
+    $options
+}
+
 function Test-Interactive {
     # True only where someone can answer: not a Datto component (SYSTEM service) and not a -NonInteractive run
+    if ($unattendedRun) { return $false }
     if (-not [Environment]::UserInteractive) { return $false }
     if ($Host.Name -notin 'ConsoleHost', 'Windows PowerShell ISE Host') { return $false }
     foreach ($a in [Environment]::GetCommandLineArgs()) { if ($a -match '^-noni') { return $false } }
@@ -155,20 +194,15 @@ try {
     $lock = $null; $haveLock = $true   # no lock to be had (e.g. not run as administrator): carry on without one
 }
 
-# The wrapper handles restarts, the UDF and the rotation prompt itself; the child scripts must not see these
-$wantReboot = Test-Truthy $env:RebootAfter
-$udfSlot    = $env:ResultUDF
-$ask        = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
-$savedEnv   = @{ RebootAfter = $env:RebootAfter; ResultUDF = $env:ResultUDF; Apply = $env:Apply }
-
-# Ask up front, before anything long runs, so whoever started it can walk away
-if ($haveLock -and [string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Interactive)) {
-    $answer     = Read-Host "If an update needs a restart, restart $env:COMPUTERNAME automatically (5-minute warning to signed-in users)? [y/N]"
-    $wantReboot = $answer -match '^\s*(y|yes)\s*$'
-    if ($wantReboot) { Write-Output 'OK: will restart automatically if needed. Run this again after the restart for the key check.' }
-    else             { Write-Output 'OK: no automatic restart. If one is needed, restart by hand and run this again.' }
-}
-Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
+# The wrapper owns reboot/UDF decisions; selected key options are forwarded through the child's environment.
+$optionNames = 'Apply', 'RebootAfter', 'KeyMode', 'Force', 'ResultUDF', 'Unattended'
+$runOptions = Get-RunOptions -Parameters $PSBoundParameters -Names $optionNames
+$savedEnv = @{}
+foreach ($name in $optionNames) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+$unattendedRun = Test-Truthy $runOptions.Unattended
+$wantReboot = Test-Truthy $runOptions.RebootAfter
+$udfSlot = $runOptions.ResultUDF
+$ask = [string]::IsNullOrWhiteSpace($runOptions.Apply) -and (Test-Interactive)
 
 $state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Bypass = '-'; Keys = '-' }
 $final  = $null
@@ -176,6 +210,17 @@ $detail = ''
 $needReboot = $false
 
 try {
+    foreach ($name in 'Apply', 'KeyMode', 'Force') {
+        [Environment]::SetEnvironmentVariable($name, $runOptions[$name], 'Process')
+    }
+    Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
+    # Ask before long-running installs, but never in an unattended run.
+    if ($haveLock -and [string]::IsNullOrWhiteSpace($runOptions.RebootAfter) -and (Test-Interactive)) {
+        $answer = Read-Host 'If an update needs a restart, restart the server 5 minutes after the install, with a warning to signed-in users? [y/N]'
+        $wantReboot = $answer -match '^\s*(y|yes)\s*$'
+        if ($wantReboot) { Write-Output 'OK: will restart automatically if needed. Run this again after the restart for the key check.' }
+        else { Write-Output 'OK: no automatic restart. If one is needed, restart by hand and run this again.' }
+    }
     do {
         if (-not $haveLock) {
             $final  = 'ALREADY_RUNNING'
@@ -209,7 +254,6 @@ try {
         $c = Invoke-Step 'CheckBypass' $psExe $work $bypassText; $state.Bypass = $c.Status
         if ($c.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'CVE-2026-105519 check says REVIEW'; break }
         if ($c.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'CVE-2026-105519 check could not run'; break }
-        $bleedApplies = $b.Status -ne 'OUT_OF_SCOPE'
         if ($b.Status -eq 'PENDING_REBOOT' -or $c.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
 
         # The out-of-band update is cumulative and carries the IIS2Bleed fix, so when it is missing it is the one
@@ -253,6 +297,15 @@ try {
             # RESTART_SCHEDULED (exit 0): nothing for a person to do. WAITING_FOR_REBOOT (exit 2): Datto shows Failure
             # on purpose, so someone restarts the server
             $final = 'WAITING_FOR_REBOOT'
+            # The deployment supervisor's deadline is shared across reboots. Leave time for the warning,
+            # startup delay and follow-up check instead of scheduling a restart after the window closes.
+            if ($wantReboot -and $env:IIS2HealDeadlineUtc) {
+                $deadline = [DateTime]::Parse($env:IIS2HealDeadlineUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                if (($deadline - [DateTime]::UtcNow).TotalMinutes -lt 10) {
+                    $detail = 'restart required, but fewer than 10 minutes remain in the deployment window; no restart scheduled'
+                    break
+                }
+            }
             if ($wantReboot) {
                 & shutdown.exe /r /t 300 /d p:2:17 /c 'Restarting in 5 minutes to finish the December 2026 IIS security updates.'
                 if ($LASTEXITCODE -eq 0) { $final = 'RESTART_SCHEDULED'; $detail = 'restart scheduled in 5 minutes (cancel: shutdown /a); run this again after it is back' }
@@ -266,11 +319,7 @@ try {
         }
 
         # ---- 4. Machine keys ----
-        if (-not $bleedApplies -and -not (Test-Truthy $env:Force)) {
-            $state.Keys = 'not needed'; $final = 'COMPLETE'
-            $detail = "all fixes in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
-            break
-        }
+        # Patching and rotation are separate: even an IIS2Bleed-unaffected host has ASP.NET keys.
         $k = Invoke-Step 'RotateKeys' $psExe $work 'Checking ASP.NET machine keys...'; $state.Keys = $k.Status
 
         if ($k.Status -eq 'REPORT_ONLY') {
@@ -282,7 +331,7 @@ try {
             if ($ask) {
                 if ($rotationRequired) { $advice = 'the previous rotation is incomplete or does not cover the current configuration; rotate again to establish a complete inventory' }
                 elseif ($found) { $advice = "configuration holds $keys machineKey file(s) and $pwds password(s): review exposure and rotate affected secrets" }
-                else        { $advice = 'no machineKey or password in the inspected configuration: rotate only if attacker code ran on this server (e.g. a Huntress NemesIIS incident)' }
+                else        { $advice = 'no explicit machineKey found; rotation still clears the auto-generated ASP.NET keys for the application pool accounts' }
                 Write-Output ''
                 Write-Output "Recommendation: $advice."
                 $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
@@ -291,9 +340,9 @@ try {
                     $k = Invoke-Step 'RotateKeys' $psExe $work 'Rotating ASP.NET machine keys (IIS restarts for a few seconds)...'; $state.Keys = $k.Status
                 } else {
                     $state.Keys = 'not rotated (declined)'
-                    $final  = 'COMPLETE'
+                    $final  = 'KEYS_TO_REVIEW'
                     $detail = 'all fixes in effect; key rotation declined'
-                    if ($pwds -gt 0) { $detail += "; $pwds connection-string password(s) in web.config to review" }
+                    if ($pwds -gt 0) { $detail += "; $pwds connection-string password(s) in configuration to review" }
                     break
                 }
             } elseif ($found) {
@@ -304,14 +353,14 @@ try {
                 break
             } else {
                 $state.Keys = 'not rotated'
-                $final  = 'COMPLETE'
-                $detail = 'all fixes in effect; no machineKey or password in the inspected configuration (rotate with Apply = true only if attacker code ran here)'
+                $final  = 'KEYS_TO_REVIEW'
+                $detail = 'all fixes in effect; auto-generated ASP.NET keys have not been rotated. Rerun with Apply = true to rotate them'
                 break
             }
         }
 
         if     ($k.Status -in 'DONE', 'ALREADY_DONE') { $final = 'COMPLETE'; $detail = 'all fixes in effect; machine keys rotated' }
-        elseif ($k.Status -eq 'OUT_OF_SCOPE')         { $final = 'COMPLETE'; $detail = 'all fixes in effect; rotation not run: ' + ($k.Line -replace '^.*\|\s*', '') }
+        elseif ($k.Status -eq 'OUT_OF_SCOPE')         { $final = 'NEEDS_REVIEW'; $detail = 'all fixes in effect; rotation not run: ' + ($k.Line -replace '^.*\|\s*', '') }
         elseif ($k.Status -eq 'BLOCKED')              { $final = 'NEEDS_REVIEW'; $detail = 'checks passed but the rotation script says BLOCKED' }
         elseif ($k.Status -eq 'NEEDS_REVIEW')         { $final = 'NEEDS_REVIEW'; $detail = 'key inventory is incomplete; resolve the items reported by the rotation script and rerun' }
         else                                          { $final = 'FAILED'; $detail = "key rotation $($k.Status)" }

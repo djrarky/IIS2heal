@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Rotates ASP.NET machine keys on an IIS server once the IIS2Bleed fix (CVE-2026-145705) is in effect.
+    Rotates ASP.NET machine keys on an IIS server after patching, including Server 2016.
 
 .DESCRIPTION
     IIS2Bleed can leak web.config, including the machineKey, and patching doesn't invalidate a key that already
@@ -16,8 +16,9 @@
     because code running as the app pool can read its own keys.
 
     When it rotates:
-      1. Refuses unless the IIS2Bleed fix is in effect (OS build at or above the fixed build, no reboot pending).
-         Install the fix and reboot first: a key rotated while the leak is open can be read again.
+      1. Refuses while a reboot is pending or, on affected builds, the IIS2Bleed fix is not in effect.
+         Server 2016 does not need an IIS2Bleed fix or Force override. Use the wrapper to verify all applicable
+         updates first: a key rotated while a vulnerability is open can be exposed again.
       2. Backs up each config file it changes to %windir%\Temp\IISKeyRotate\<date-time>-<unique-id>
          after restricting access to Administrators and SYSTEM. Stops if permissions cannot be set.
          The backups hold old keys and other configuration secrets, for rollback.
@@ -48,21 +49,27 @@
     ALREADY_DONE   0     rotated on an earlier run; configuration and app pools still match (Force rotates again)
     FAILED         1     rotation started but a step failed; IIS is started again either way
     BLOCKED        2     IIS2Bleed fix not in effect yet, or a reboot is pending
-    OUT_OF_SCOPE   3     not Windows Server, IIS not installed, SharePoint, or a Windows version IIS2Bleed
-                         doesn't affect (Server 2016, 23H2; Force = true rotates anyway)
+    OUT_OF_SCOPE   3     not Windows Server, IIS not installed, SharePoint, or an unsupported Windows build
+                         (Force = true permits other builds after you review their patch status)
     ERROR          4     could not run
     NEEDS_REVIEW   5     key inventory incomplete; no changes made, resolve the reported items and rerun
     REPORT_ONLY    6     shows what would change; set Apply = true to rotate
 
-    Options (Datto RMM component variables, or $env:Name = 'value' before running in a console):
+    Saved-script arguments (explicit arguments override matching environment variables):
+      .\Rotate-IISMachineKey.ps1 -Unattended -Apply -KeyMode Remove
+      -Unattended disables prompts; it does not itself enable rotation.
+
+    Options (also supported as Datto component variables or $env:Name = 'value'):
       Apply     = true|false      true: rotate without asking. false: report only. Not set: ask in a console,
                                   report only as a Datto component
       KeyMode   = Remove|Replace  what to do with keys written into configuration files (default: Remove)
-      Force     = true            rotate again after an earlier rotation, or on Server 2016/23H2
+      Force     = true            rotate again after an earlier rotation, or allow an unsupported Windows build
       ResultUDF = 1..30           also write the result line to that Datto RMM UDF
 
 .NOTES
-    Version 1.3, 2026-12-11. 1.3: includes machine.config; rejects incomplete inventories, hive failures and
+    Version 1.4, 2026-12-11. 1.4: adds named arguments and Unattended mode; supports rotation on Server 2016
+    without Force; pending reboots always block it.
+    1.3: includes machine.config; rejects incomplete inventories, hive failures and
     backup ACL failures; validates completion against the current inventory and retains pending attempts.
     1.2: always starts IIS again after the rotation, even when iisreset /stop fails
     partway (1.1 left IIS stopped), and checks that every IIS service that was running is running again.
@@ -70,6 +77,15 @@
     passwords found in web.config. Pairs with Verify-/Remediate-CVE-2026-145705.ps1 1.0.
     Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
 #>
+
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [ValidateSet('Remove', 'Replace')][string]$KeyMode,
+    [switch]$Force,
+    [ValidateRange(1, 30)][int]$ResultUDF,
+    [switch]$Unattended
+)
 
 function Get-RegValue {
     param([string]$Path, [string]$Name)
@@ -95,6 +111,22 @@ function Test-KBListed {
 
 function Test-Truthy { param($Value) [string]$Value -match '^(1|true|yes)$' }
 
+function Get-RunOptions {
+    # Explicit parameters, including -Apply:$false, override matching Datto environment variables.
+    param([System.Collections.IDictionary]$Parameters, [string[]]$Names)
+    $options = @{}
+    foreach ($name in $Names) {
+        if ($Parameters.ContainsKey($name)) {
+            $value = $Parameters[$name]
+            if ($value -is [System.Management.Automation.SwitchParameter]) { $value = ([bool]$value).ToString().ToLowerInvariant() }
+            $options[$name] = [string]$value
+        } else {
+            $options[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+    }
+    $options
+}
+
 function Get-PatchGate {
     # Is the IIS2Bleed fix in effect? Same fixed builds as Verify-CVE-2026-145705.ps1.
     $cv    = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -108,11 +140,13 @@ function Get-PatchGate {
     $reboot = (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
               (Test-RegKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
     if (-not $fix.ContainsKey($build)) {
-        return [pscustomobject]@{ Covered = $false; Ok = $false; Reboot = $reboot; Text = "build $build.$ubr" }
+        # Server 2016 still has ASP.NET keys to rotate even though IIS2Bleed does not apply.
+        return [pscustomobject]@{ Supported = ($build -eq 14393); Covered = $false; Ok = -not $reboot; Reboot = $reboot; Text = "build $build.$ubr" }
     }
     $f       = $fix[$build]
     $patched = ($ubr -ge $f.UBR) -or ([bool]$f.Hotpatch -and (Test-KBListed $f.Hotpatch))
     [pscustomobject]@{
+        Supported = $true
         Covered = $true
         Ok      = $patched -and -not $reboot
         Reboot  = $reboot
@@ -391,8 +425,8 @@ function Invoke-Rotation {
 
     $gate   = Get-PatchGate
     $r.Gate = $gate.Text
-    if (-not $gate.Covered -and -not $force) {
-        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = "IIS2Bleed doesn't affect this Windows version; Force = true rotates anyway"; return $r
+    if (-not $gate.Supported -and -not $force) {
+        $r.Status = 'OUT_OF_SCOPE'; $r.Detail = 'Windows version outside the supported rotation builds; review patch status before using Force = true'; return $r
     }
 
     [xml]$ahc = Get-Content -LiteralPath "$sysDir\inetsrv\config\applicationHost.config" -Raw
@@ -419,7 +453,7 @@ function Invoke-Rotation {
     $staleMarker   = $marker -and ($savedHash -ne $fingerprint)
     $pending       = Test-Truthy (Get-RegValue 'SOFTWARE\Axon\IISKeyRotate' 'RotationPending')
 
-    if ($gate.Covered -and -not $gate.Ok) {
+    if ($gate.Reboot -or ($gate.Covered -and -not $gate.Ok)) {
         $r.Status = 'BLOCKED'
         $r.Detail = $(if ($gate.Reboot) { 'a reboot is pending; reboot, check, then rotate' } else { 'IIS2Bleed fix not installed yet; patch and reboot first' })
         return $r
@@ -526,6 +560,7 @@ function Invoke-Rotation {
 # ---------------- main ----------------
 function Test-Interactive {
     # True only where someone can answer: not a Datto component (SYSTEM service) and not a -NonInteractive run
+    if ($unattendedRun) { return $false }
     if (-not [Environment]::UserInteractive) { return $false }
     if ($Host.Name -notin 'ConsoleHost', 'Windows PowerShell ISE Host') { return $false }
     foreach ($a in [Environment]::GetCommandLineArgs()) { if ($a -match '^-noni') { return $false } }
@@ -562,40 +597,54 @@ function Show-Result {
 
 $exitCodes = @{ DONE = 0; ALREADY_DONE = 0; FAILED = 1; BLOCKED = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; REPORT_ONLY = 6 }
 
-# Apply = true rotates, Apply = false only reports. Not set: ask in an interactive console, report only elsewhere.
-$ask   = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
-$apply = Test-Truthy $env:Apply
-
-try   { $res = Invoke-Rotation -Apply:$apply; $line = Get-ResultLine $res }
-catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
-Show-Result $res $line
-
-if ($ask -and $res -and $res.Status -eq 'REPORT_ONLY') {
-    Write-Output ''
-    $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
-    if ($answer -match '^\s*(y|yes)\s*$') {
-        try   { $res = Invoke-Rotation -Apply; $line = Get-ResultLine $res }
-        catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
-        Write-Output ''
-        Show-Result $res $line
-    } else {
-        Write-Output 'Not rotated.'
+$runOptions = Get-RunOptions -Parameters $PSBoundParameters -Names @('Apply', 'KeyMode', 'Force', 'ResultUDF', 'Unattended')
+$unattendedRun = Test-Truthy $runOptions.Unattended
+$udfSlot = $runOptions.ResultUDF
+$savedKeyEnv = @{ KeyMode = $env:KeyMode; Force = $env:Force }
+try {
+    foreach ($name in 'KeyMode', 'Force') {
+        [Environment]::SetEnvironmentVariable($name, $runOptions[$name], 'Process')
     }
-}
+    # Apply = true rotates, Apply = false only reports. Not set: ask in an interactive console, report only elsewhere.
+    $ask = [string]::IsNullOrWhiteSpace($runOptions.Apply) -and (Test-Interactive)
+    $applyKeys = Test-Truthy $runOptions.Apply
 
-$code = if ($res) { $exitCodes[$res.Status] } else { 4 }
+    try   { $res = Invoke-Rotation -Apply:$applyKeys; $line = Get-ResultLine $res }
+    catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
+    Show-Result $res $line
 
-if ($env:ResultUDF -match '^([1-9]|[12][0-9]|30)$') {
-    try {
-        $udf = ($line -replace '^RESULT: ', '') + (' | {0:yyyy-MM-dd HH:mm}' -f (Get-Date))
-        if ($udf.Length -gt 255) { $udf = $udf.Substring(0, 255) }
-        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
-        $key  = $base.CreateSubKey('SOFTWARE\CentraStage')
-        $key.SetValue("Custom$($env:ResultUDF)", $udf, [Microsoft.Win32.RegistryValueKind]::String)
-        $key.Close()
-        Write-Output "Datto RMM UDF $($env:ResultUDF): $udf"
-    } catch {
-        Write-Output "Could not write UDF $($env:ResultUDF): $($_.Exception.Message)"
+    if ($ask -and $res -and $res.Status -eq 'REPORT_ONLY') {
+        Write-Output ''
+        $answer = Read-Host "Rotate the machine keys on $env:COMPUTERNAME now? IIS restarts for a few seconds and everyone signed in to these sites is signed out [y/N]"
+        if ($answer -match '^\s*(y|yes)\s*$') {
+            try   { $res = Invoke-Rotation -Apply; $line = Get-ResultLine $res }
+            catch { $res = $null; $line = "RESULT: ERROR | Host: $env:COMPUTERNAME | $($_.Exception.Message)" }
+            Write-Output ''
+            Show-Result $res $line
+        } else {
+            Write-Output 'Not rotated.'
+        }
+    }
+
+    $code = if ($res) { $exitCodes[$res.Status] } else { 4 }
+
+    if ($udfSlot -match '^([1-9]|[12][0-9]|30)$') {
+        try {
+            $udf = ($line -replace '^RESULT: ', '') + (' | {0:yyyy-MM-dd HH:mm}' -f (Get-Date))
+            if ($udf.Length -gt 255) { $udf = $udf.Substring(0, 255) }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+            $key  = $base.CreateSubKey('SOFTWARE\CentraStage')
+            $key.SetValue("Custom$($udfSlot)", $udf, [Microsoft.Win32.RegistryValueKind]::String)
+            $key.Close()
+            Write-Output "Datto RMM UDF $($udfSlot): $udf"
+        } catch {
+            Write-Output "Could not write UDF $($udfSlot): $($_.Exception.Message)"
+        }
+    }
+
+} finally {
+    foreach ($name in $savedKeyEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedKeyEnv[$name], 'Process')
     }
 }
 
