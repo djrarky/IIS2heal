@@ -44,8 +44,7 @@
     "broken": WAITING_FOR_REBOOT, KEYS_TO_REVIEW and ALREADY_RUNNING need a person, not a fix.
 
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
-      irm a.xon.ac/iis2heal | iex          (short link; works from inside the US only)
-      irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
+      irm https://raw.githubusercontent.com/djrarky/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
 
     Options (Datto RMM component variables; in a console they skip the matching question):
       RebootAfter = true|false      restart 5 minutes after an install that needs it (Datto default: don't restart)
@@ -56,10 +55,11 @@
       ResultUDF   = 1..30           write the summary line to that Datto RMM UDF
 
     Anyone who can change the scripts in the repository can run code as SYSTEM on every server this runs on.
-    Keep the GitHub repository and the short-link service locked down.
+    Keep the GitHub repository locked down.
 
 .NOTES
-    Version 1.7, 2026-12-11. 1.7: propagates unresolved key inventories and incomplete or outdated rotations.
+    Version 1.8, 2026-12-11. 1.8: downloads all step scripts from the djrarky/IIS2heal fork.
+    1.7: propagates unresolved key inventories and incomplete or outdated rotations.
     1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
     Success; WAITING_FOR_REBOOT (exit 2, Failure in Datto) only when nobody scheduled one. Only one run at a time
     per server (ALREADY_RUNNING); that run doesn't write the UDF, so the real result isn't overwritten.
@@ -73,7 +73,7 @@
     Set the Datto component timeout to at least 120 minutes: one run can install the .NET and Windows updates.
 #>
 
-$Base = 'https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
+$Base = 'https://raw.githubusercontent.com/djrarky/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
 $Urls = @{
     CheckNemesIIS = "$Base/Verify-CVE-2026-142748.ps1"
     FixNemesIIS   = "$Base/Remediate-CVE-2026-142748.ps1"
