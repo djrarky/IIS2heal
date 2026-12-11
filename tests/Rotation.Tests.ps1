@@ -177,7 +177,7 @@ function Invoke-TestWrapper($KeyResult, [string]$BleedStatus = 'PATCHED', [switc
     [pscustomobject]@{ Status = $final; Detail = $detail }
 }
 
-function Invoke-DeploymentEntry([hashtable]$Options) {
+function Invoke-DeploymentEntry([hashtable]$Options, [switch]$ViaExpression) {
     function Read-Host { throw 'An unattended deployment tried to prompt' }
     function shutdown.exe { $script:ShutdownCalled = $true; $script:LASTEXITCODE = 0 }
     function Invoke-Step($Name, $PsExe, $WorkDir, $Status) {
@@ -198,10 +198,55 @@ function Invoke-DeploymentEntry([hashtable]$Options) {
         [pscustomobject]@{ Status = 'PATCHED'; Line = 'RESULT: PATCHED' }
     }
     $haveLock = $true; $lock = $null
+    if ($ViaExpression) {
+        # Isolate the console scope, but execute the real param block and main body through iex.
+        return & { param($text) $text | Invoke-Expression } $wrapperEntry.ToString()
+    }
     & $wrapperEntry @Options
 }
 
 try {
+    Run-Test 'Invoke-Expression accepts optional validated parameters without enabling defaults' {
+        foreach ($probe in $wrapperOptionsProbe, $rotationOptionsProbe) {
+            $env:KeyMode = ''; $env:ResultUDF = ''
+            $options = & { param($text) $text | Invoke-Expression } $probe.ToString()
+            Assert-True ([string]::IsNullOrEmpty($options.KeyMode)) 'Unbound KeyMode must retain environment/default resolution'
+            Assert-True ([string]::IsNullOrEmpty($options.ResultUDF)) 'IEX must not enable UDF 1 through its binding default'
+            $env:KeyMode = 'Replace'; $env:ResultUDF = '12'
+            $options = & { param($text) $text | Invoke-Expression } $probe.ToString()
+            Assert-Equal $options.KeyMode 'Replace' 'IEX must retain environment KeyMode'
+            Assert-Equal $options.ResultUDF '12' 'IEX must retain explicitly configured environment UDF'
+        }
+    }
+    Run-Test 'Invoke-Expression can retry in a console left by the previous validation failure' {
+        foreach ($probe in $wrapperOptionsProbe, $rotationOptionsProbe) {
+            $results = & {
+                param($text)
+                $failed = $false
+                try { Invoke-Expression '[CmdletBinding()]param([ValidateSet("Remove", "Replace")][string]$KeyMode)' }
+                catch { $failed = $true }
+                Assert-True $failed 'Reproduce the old empty KeyMode validation failure'
+                $text | Invoke-Expression
+                $text | Invoke-Expression
+            } $probe.ToString()
+            Assert-Equal $results.Count 2 'Both retry and repeated invocation must succeed'
+            foreach ($options in $results) {
+                Assert-True ([string]::IsNullOrEmpty($options.ResultUDF)) 'Retry must not enable a default UDF'
+            }
+        }
+    }
+    Run-Test 'wrapper and standalone rotation main flows run through Invoke-Expression' {
+        $env:Apply = 'true'; $env:Unattended = 'true'; $env:KeyMode = 'Replace'
+        $result = Invoke-DeploymentEntry @{} -ViaExpression
+        Assert-Equal $result.Status 'COMPLETE' 'Wrapper IEX completion'
+        Assert-True ([string]::IsNullOrEmpty($result.UdfSlot)) 'Wrapper IEX does not select a UDF'
+        Assert-Equal $script:ChildOptions.KeyMode 'Replace' 'Wrapper IEX forwards the selected key mode'
+        Write-FixtureXml $script:Site "<configuration><system.web>$script:KeyXml</system.web></configuration>"
+        $result = & { param($text) $text | Invoke-Expression } $rotationEntry.ToString() | Where-Object { $_.PSObject.Properties['EntryStatus'] }
+        Assert-Equal $result.EntryStatus 'DONE' 'Standalone IEX rotation'
+        Assert-Equal $result.Code 0 'Standalone IEX exit status'
+        Assert-True ((Read-Xml $script:Site).configuration.'system.web'.machineKey.validationKey -match '^[0-9A-F]{128}$') 'Standalone IEX honors Replace'
+    }
     Run-Test 'standalone rotation accepts unattended arguments and restores environment options' {
         function Read-Host { throw 'Standalone unattended rotation tried to prompt' }
         $env:Apply = 'false'; $env:KeyMode = 'Remove'; $env:Force = 'false'

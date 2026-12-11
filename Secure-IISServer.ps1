@@ -68,7 +68,8 @@
     Keep the GitHub repository locked down.
 
 .NOTES
-    Version 1.10, 2026-12-11. 1.10: patches servers without IIS and reports COMPLETE_NO_IIS after verification.
+    Version 1.11, 2026-12-11. 1.11: fixes validated parameter defaults when launched through irm | iex.
+    1.10: patches servers without IIS and reports COMPLETE_NO_IIS after verification.
     1.9: reaches key rotation on Server 2016 and already-patched hosts; skipped/declined
     rotation cannot report COMPLETE, including when only auto-generated keys are present. Adds named
     arguments and Unattended mode for deployment; retains Datto environment-variable compatibility.
@@ -91,11 +92,14 @@
 param(
     [switch]$Apply,
     [switch]$RebootAfter,
-    [ValidateSet('Remove', 'Replace')][string]$KeyMode,
+    [ValidateSet('Remove', 'Replace')][string]$KeyMode = 'Remove',
     [switch]$Force,
-    [ValidateRange(1, 30)][int]$ResultUDF,
+    [ValidateRange(1, 30)][int]$ResultUDF = 1,
     [switch]$Unattended
 )
+
+# Valid defaults are required by Invoke-Expression when it adds validation attributes to variables.
+# Get-RunOptions reads only explicitly bound arguments or environment variables; these defaults do not enable a UDF.
 
 $Base = 'https://raw.githubusercontent.com/djrarky/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
 $Urls = @{

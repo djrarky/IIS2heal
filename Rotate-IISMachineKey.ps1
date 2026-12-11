@@ -67,7 +67,8 @@
       ResultUDF = 1..30           also write the result line to that Datto RMM UDF
 
 .NOTES
-    Version 1.4, 2026-12-11. 1.4: adds named arguments and Unattended mode; supports rotation on Server 2016
+    Version 1.5, 2026-12-11. 1.5: fixes validated parameter defaults when launched through irm | iex.
+    1.4: adds named arguments and Unattended mode; supports rotation on Server 2016
     without Force; pending reboots always block it.
     1.3: includes machine.config; rejects incomplete inventories, hive failures and
     backup ACL failures; validates completion against the current inventory and retains pending attempts.
@@ -81,11 +82,14 @@
 [CmdletBinding()]
 param(
     [switch]$Apply,
-    [ValidateSet('Remove', 'Replace')][string]$KeyMode,
+    [ValidateSet('Remove', 'Replace')][string]$KeyMode = 'Remove',
     [switch]$Force,
-    [ValidateRange(1, 30)][int]$ResultUDF,
+    [ValidateRange(1, 30)][int]$ResultUDF = 1,
     [switch]$Unattended
 )
+
+# Valid defaults are required by Invoke-Expression when it adds validation attributes to variables.
+# Get-RunOptions reads only explicitly bound arguments or environment variables; these defaults do not enable a UDF.
 
 function Get-RegValue {
     param([string]$Path, [string]$Name)
