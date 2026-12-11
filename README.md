@@ -1,6 +1,6 @@
 # IIS2heal
 
-PowerShell scripts that check and fix the three December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys when you confirm or set `Apply=true`. The deployment launcher automatically continues after reboot and saves a result for RMM reporting. For a manual run, rerun the wrapper after each restart until it reports `COMPLETE`, confirming both patch checks and key rotation.
+PowerShell scripts that check and fix the three December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys when you confirm or set `Apply=true`. The deployment launcher automatically continues after reboot and saves a result for RMM reporting. For a manual run, rerun the wrapper after each restart until it reports `COMPLETE` (patch checks and key rotation) or `COMPLETE_NO_IIS` (patch checks passed; IIS is not installed).
 
 | Name | CVE | What it is | What fixes it |
 |---|---|---|---|
@@ -24,6 +24,8 @@ It asks two questions, so you don't need to set any variables:
 Each step prints a timestamped status line, and its output shows as it runs. Installing a cumulative update can take 30 to 60 minutes.
 
 If you installed the updates manually, the wrapper verifies them and proceeds to key rotation. Server 2016 is included even though IIS2Bleed does not apply to it. No explicit `machineKey` in configuration does not mean there are no keys: rotation also clears the app pool accounts' auto-generated ASP.NET keys.
+
+Servers without IIS still receive all applicable Windows/.NET updates and required reboots. After verification, they report `COMPLETE_NO_IIS` with key rotation marked not applicable. A stopped IIS service still counts as installed and requires the normal rotation step.
 
 To rotate without the confirmation prompt once the patch checks pass:
 
@@ -87,11 +89,12 @@ Automatic restarts are limited to **three**, and worker attempts to **four** (in
 
 ### Success, failure and pending results
 
-The deployment launcher/collector use N-sight-specific exit codes. **Only `COMPLETE` returns 0 (Pass)**. All other outcomes return a code above 1000 (Fail), preserving text output as [N-able recommends](https://documentation.n-able.com/remote-management/userguide/Content/script_guide_return.htm). N-sight has no third pending exit-code state: read the `RESULT:` text to distinguish work in progress from a failure.
+The deployment launcher/collector use N-sight-specific exit codes. **`COMPLETE` and `COMPLETE_NO_IIS` return 0 (Pass)**. All incomplete/failure outcomes return a code above 1000 (Fail), preserving text output as [N-able recommends](https://documentation.n-able.com/remote-management/userguide/Content/script_guide_return.htm). N-sight has no third pending exit-code state: read the `RESULT:` text to distinguish work in progress from a failure.
 
 | Result | Exit | Meaning |
 |---|---|---|
 | `COMPLETE` | 0 | All applicable fixes verified and machine keys rotated, or a previous rotation still matches. |
+| `COMPLETE_NO_IIS` | 0 | All applicable fixes verified; IIS is not installed, so key rotation does not apply. |
 | `QUEUED` / `RUNNING` | 1009 / 1008 | Worker queued or executing; collect again later. |
 | `RESTART_SCHEDULED` / `WAITING_FOR_REBOOT` | 1010 / 1002 | Verification and key rotation are not yet complete. Resume task remains installed. |
 | `FAILED` / `ERROR` | 1001 / 1004 | Inspect the saved log; resolve the error and redeploy. |
@@ -146,6 +149,7 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | Result | Exit code | Next step |
 |---|---|---|
 | `COMPLETE` | 0 | All applicable fixes are in effect. Keys were rotated now (`DONE`), or a previous completed rotation still matches the current inventory (`ALREADY_DONE`). |
+| `COMPLETE_NO_IIS` | 0 | All applicable fixes are in effect; IIS is not installed and key rotation does not apply. |
 | `RESTART_SCHEDULED` | 0 | An update is installed and the restart is scheduled (`RebootAfter` was `true`). Run it again after the restart. |
 | `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
 | `WAITING_FOR_REBOOT` | 2 | An update is installed and needs a restart that nobody scheduled. Restart, then run it again. |

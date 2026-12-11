@@ -32,6 +32,7 @@
 
     Result              Exit  Meaning / next step
     COMPLETE            0     all fixes in effect; keys rotated now or an earlier rotation still matches
+    COMPLETE_NO_IIS     0     all fixes in effect; IIS is not installed, so key rotation does not apply
     RESTART_SCHEDULED   0     an update is installed and the restart is scheduled (RebootAfter = true); run this
                               again after the restart
     FAILED              1     an install or the rotation failed; see the step output
@@ -67,7 +68,8 @@
     Keep the GitHub repository locked down.
 
 .NOTES
-    Version 1.9, 2026-12-11. 1.9: reaches key rotation on Server 2016 and already-patched hosts; skipped/declined
+    Version 1.10, 2026-12-11. 1.10: patches servers without IIS and reports COMPLETE_NO_IIS after verification.
+    1.9: reaches key rotation on Server 2016 and already-patched hosts; skipped/declined
     rotation cannot report COMPLETE, including when only auto-generated keys are present. Adds named
     arguments and Unattended mode for deployment; retains Datto environment-variable compatibility.
     1.8: downloads all step scripts from the djrarky/IIS2heal fork.
@@ -319,6 +321,14 @@ try {
         }
 
         # ---- 4. Machine keys ----
+        # Non-IIS servers still receive every applicable update and reboot above. A service inventory error
+        # must fail, not be mistaken for absent IIS; a stopped W3SVC still means IIS is installed.
+        if (-not (Get-Service -ErrorAction Stop | Where-Object { $_.Name -eq 'W3SVC' })) {
+            $state.Keys = 'not applicable (IIS not installed)'
+            $final = 'COMPLETE_NO_IIS'
+            $detail = 'all fixes in effect; IIS is not installed, so machine-key rotation does not apply'
+            break
+        }
         # Patching and rotation are separate: even an IIS2Bleed-unaffected host has ASP.NET keys.
         $k = Invoke-Step 'RotateKeys' $psExe $work 'Checking ASP.NET machine keys...'; $state.Keys = $k.Status
 
@@ -380,7 +390,7 @@ try {
     }
 }
 
-$exitCodes = @{ COMPLETE = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4
+$exitCodes = @{ COMPLETE = 0; COMPLETE_NO_IIS = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4
                 NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7 }
 $line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | keys: {5} | {6}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Keys, $detail
 Write-Output ''

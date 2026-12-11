@@ -88,6 +88,7 @@ try {
             Assert ((Get-DeploymentCode $status) -gt 1000) "$status must not pass or use a reserved exit code"
         }
         Equal (Get-DeploymentCode COMPLETE) 0 'COMPLETE exit code'
+        Equal (Get-DeploymentCode COMPLETE_NO_IIS) 0 'Verified non-IIS patching exit code'
     }
     Test 'launch persists options and arms startup recovery before starting the worker' {
         $state = Launch
@@ -139,6 +140,16 @@ try {
         $script:boot = $script:boot.AddHours(1); $script:workerResult = 'COMPLETE'
         Equal (Invoke-DeploymentWorker).Status 'COMPLETE' 'Manual reboot continuation'
         Assert (-not $script:observedOptions.Reboot) 'Permission stays disabled'
+    }
+    Test 'verified non-IIS patching removes continuation and reports success without claiming rotation' {
+        $null = Launch
+        $script:workerResult = 'COMPLETE_NO_IIS'
+        $state = Invoke-DeploymentWorker
+        Equal $state.Status 'COMPLETE_NO_IIS' 'Non-IIS result preserved'
+        Equal (Get-DeploymentReport (Read-DeploymentState)).Code 0 'Non-IIS patching passes'
+        Assert ($null -eq $script:task) 'Non-IIS completion removes startup task'
+        $null = Invoke-DeploymentWorker
+        Equal $script:workerCalls 1 'No repeated work after non-IIS completion'
     }
     Test 'duplicate deployment cannot reset state, replace code or enable Force' {
         $first = Launch
@@ -251,6 +262,8 @@ exit 0
         Equal $env:RebootAfter 'true' 'Caller reboot restored'
         Equal $env:Force 'true' 'Caller Force restored'
         Equal $env:ResultUDF '12' 'Caller UDF restored'
+        Set-Content -LiteralPath (Join-Path $root 'Secure-IISServer.ps1') -Value 'Write-Output "RESULT: COMPLETE_NO_IIS | patches verified; key rotation not applicable"; exit 0'
+        Equal (& $actualWrapper $state $false ([DateTime]::UtcNow.AddMinutes(1))).Status 'COMPLETE_NO_IIS' 'Non-IIS wrapper exit accepted'
         Set-Content -LiteralPath (Join-Path $root 'Secure-IISServer.ps1') -Value 'Write-Output "RESULT: COMPLETE"; exit 4'
         $failed = $false
         try { & $actualWrapper $state $false ([DateTime]::UtcNow.AddMinutes(1)) | Out-Null } catch { $failed = $true }

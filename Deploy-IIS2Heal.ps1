@@ -10,7 +10,7 @@
     The deadline is fixed at deployment start, includes reboot time, and is enforced during worker execution.
     Task output and state are retained under %ProgramData%\IIS2heal for reporting.
 
-    Only COMPLETE returns exit 0. All incomplete/failure results return codes above 1000 for N-sight.
+    COMPLETE and COMPLETE_NO_IIS return exit 0. Incomplete/failure results return codes above 1000 for N-sight.
     A launcher result cannot be updated after reboot: collect the final result with -StatusOnly.
     Saved results describe the last deployment, with its ID and UTC timestamp, not a live health check.
 .PARAMETER Deploy
@@ -26,7 +26,8 @@
 .PARAMETER StatusOnly
     Read the saved deployment result without downloading scripts, patching, rotating or rebooting.
 .NOTES
-    Version 1.0, 2026-12-11. Windows PowerShell 5.1; run as administrator or SYSTEM.
+    Version 1.1, 2026-12-11. Adds COMPLETE_NO_IIS for verified patching without IIS.
+    Windows PowerShell 5.1; run as administrator or SYSTEM.
     Worker is an internal scheduled-task entry point, not a deployment option.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Status')]
@@ -48,7 +49,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 else { $psExe = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" }
 
 function Get-DeploymentCode([string]$Status) {
-    $codes = @{ COMPLETE = 0; FAILED = 1001; WAITING_FOR_REBOOT = 1002; OUT_OF_SCOPE = 1003; ERROR = 1004
+    $codes = @{ COMPLETE = 0; COMPLETE_NO_IIS = 0; FAILED = 1001; WAITING_FOR_REBOOT = 1002; OUT_OF_SCOPE = 1003; ERROR = 1004
         NEEDS_REVIEW = 1005; KEYS_TO_REVIEW = 1006; ALREADY_RUNNING = 1007; RUNNING = 1008
         QUEUED = 1009; RESTART_SCHEDULED = 1010; NOT_STARTED = 1011; INTERRUPTED = 1012; EXPIRED = 1013 }
     if ($codes.ContainsKey($Status)) { return $codes[$Status] }
@@ -271,7 +272,7 @@ function Invoke-DeploymentWrapper($State, [bool]$AllowReboot, [DateTime]$Deadlin
         if (-not $matches.Count) { throw "Wrapper exited $code without a RESULT line; see $log" }
         $last = $matches[$matches.Count - 1]
         $status = $last.Groups[1].Value
-        $expected = @{ COMPLETE = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7 }
+        $expected = @{ COMPLETE = 0; COMPLETE_NO_IIS = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7 }
         if (-not $expected.ContainsKey($status) -or $code -ne $expected[$status]) { throw "Unexpected wrapper result $status (exit $code); see $log" }
         [pscustomobject]@{ Status = $status; Detail = ($last.Value -replace '^RESULT:\s*[A-Z_]+\s*\|\s*', '') }
     } finally {

@@ -57,6 +57,7 @@ function New-Fixture {
     $script:Build = 14393; $script:Ubr = 9784; $script:RebootPending = $false
     $script:StepCalls = [Collections.Generic.List[string]]::new()
     $script:NeedsReboot = $false; $script:StepFailure = $false; $script:ShutdownCalled = $false
+    $script:NoIIS = $false; $script:ServiceReadFailure = $false; $script:IISStopped = $false; $script:NeedsInstall = $false
     $script:ChildOptions = $null
     $script:ProfileDeletes = 0
     $script:Site = Join-Path $env:windir 'site/web.config'
@@ -98,8 +99,13 @@ function Get-PatchGate {
 }
 function Test-RegKey($Path) { return $script:RebootPending }
 function Get-Service($Name, $ErrorAction) {
+    if (-not $Name) {
+        if ($script:ServiceReadFailure) { throw 'service inventory unavailable' }
+        $Name = 'WAS', 'W3SVC'
+    }
     foreach ($n in $Name) {
-        if ($n -in 'W3SVC', 'WAS') { [pscustomobject]@{ Name = $n; Status = 'Running' } }
+        if ($n -eq 'W3SVC' -and $script:NoIIS) { continue }
+        if ($n -in 'W3SVC', 'WAS') { [pscustomobject]@{ Name = $n; Status = $(if ($script:IISStopped) { 'Stopped' } else { 'Running' }) } }
     }
 }
 function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, $WindowStyle) {
@@ -176,6 +182,12 @@ function Invoke-DeploymentEntry([hashtable]$Options) {
     function shutdown.exe { $script:ShutdownCalled = $true; $script:LASTEXITCODE = 0 }
     function Invoke-Step($Name, $PsExe, $WorkDir, $Status) {
         if ($script:StepFailure) { throw 'simulated step failure' }
+        $script:StepCalls.Add($Name)
+        if ($Name -eq 'CheckNemesIIS' -and $script:NeedsInstall) { return [pscustomobject]@{ Status = 'NOT_PATCHED'; Line = 'RESULT: NOT_PATCHED' } }
+        if ($Name -eq 'FixNemesIIS') {
+            $script:NeedsInstall = $false; $script:NeedsReboot = $true
+            return [pscustomobject]@{ Status = 'REBOOT_REQUIRED'; Line = 'RESULT: REBOOT_REQUIRED' }
+        }
         if ($Name -eq 'RotateKeys') {
             $script:ChildOptions = @{ Apply = $env:Apply; Force = $env:Force; KeyMode = $env:KeyMode; RebootAfter = $env:RebootAfter; ResultUDF = $env:ResultUDF }
             if (Test-Truthy $env:Apply) { return [pscustomobject]@{ Status = 'DONE'; Line = 'RESULT: DONE' } }
@@ -293,6 +305,23 @@ try {
         $keyResult = [pscustomobject]@{ Status = 'DONE'; Line = 'RESULT: DONE' }
         Assert-Equal (Invoke-TestWrapper $keyResult -BleedStatus 'OUT_OF_SCOPE').Status 'COMPLETE' 'Patched Server 2016 result'
         Assert-Equal ($script:StepCalls -join ',') 'CheckNemesIIS,CheckBleed,CheckBypass,RotateKeys' 'Checks must lead to rotation without reinstalling patches'
+    }
+    Run-Test 'non-IIS servers still install updates and reboot before reporting complete without keys' {
+        $script:NoIIS = $true; $script:NeedsInstall = $true
+        Assert-Equal (Invoke-DeploymentEntry @{ Apply = $true; RebootAfter = $true; Unattended = $true }).Status 'RESTART_SCHEDULED' 'Non-IIS host must still patch and reboot'
+        Assert-True ($script:StepCalls -contains 'FixNemesIIS') 'Update installation must not be skipped'
+        Assert-True $script:ShutdownCalled 'Required reboot must still be scheduled'
+        Assert-True ($script:StepCalls -notcontains 'RotateKeys') 'No rotation before reboot'
+        $script:NeedsReboot = $false; $script:StepCalls.Clear()
+        Assert-Equal (Invoke-DeploymentEntry @{ Apply = $true; RebootAfter = $true; Unattended = $true }).Status 'COMPLETE_NO_IIS' 'Verified non-IIS completion'
+        Assert-Equal ($script:StepCalls -join ',') 'CheckNemesIIS,CheckBleed,CheckBypass' 'All patch checks still run without rotating'
+    }
+    Run-Test 'stopped IIS still needs rotation and service inventory errors cannot claim success' {
+        $script:IISStopped = $true
+        Assert-Equal (Invoke-DeploymentEntry @{ Apply = $true; Unattended = $true }).Status 'COMPLETE' 'Stopped IIS still rotates'
+        Assert-True ($script:StepCalls -contains 'RotateKeys') 'Stopped does not mean absent'
+        $script:ServiceReadFailure = $true
+        Assert-Equal (Invoke-DeploymentEntry @{ Apply = $true; Unattended = $true }).Status 'ERROR' 'Unreadable service inventory cannot report no IIS'
     }
     Run-Test 'report-only automatic keys and declined rotation cannot report COMPLETE' {
         $keyResult = [pscustomobject]@{ Status = 'REPORT_ONLY'; Line = 'RESULT: REPORT_ONLY | explicit keys in 0 file(s), passwords in 0 connection string(s), 1 app pool(s); not rotated' }
